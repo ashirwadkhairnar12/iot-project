@@ -1,0 +1,223 @@
+# =============================================================
+# .github/workflows/deploy.yml
+#
+# Flow:
+#   Push to any branch
+#     → Build Docker image (linux/amd64)
+#     → Tag as <branch>-<commit_sha>
+#     → Push to ECR
+#     → Re-tag as latest-<branch> using imagetools (no overwrite)
+#     → Delete old images keeping only last 2 per branch
+#     → Strip invalid fields from task definition
+#     → Update ECS service for that branch
+#
+# GitHub Secrets required (Settings → Secrets → Actions):
+#   AWS_ACCESS_KEY_ID
+#   AWS_SECRET_ACCESS_KEY
+#   AWS_REGION              e.g. ap-south-1
+#   ECR_REPOSITORY          e.g. iot-dashboard
+#   ECS_CLUSTER             e.g. iot-cluster
+#   TASK_DEFINITION_FAMILY  e.g. iot-dashboard-task
+#   CONTAINER_NAME          e.g. iot-dashboard
+# =============================================================
+
+name: Build & Deploy to ECS
+
+on:
+  push:
+    branches:
+      - '**'
+
+env:
+  AWS_REGION:     ${{ secrets.AWS_REGION }}
+  ECR_REPOSITORY: ${{ secrets.ECR_REPOSITORY }}
+  ECS_CLUSTER:    ${{ secrets.ECS_CLUSTER }}
+
+jobs:
+  deploy:
+    name: Build → ECR → ECS (${{ github.ref_name }})
+    runs-on: ubuntu-latest
+
+    steps:
+
+      # ── 1. Checkout ───────────────────────────────────────────
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # ── 2. Set up Docker Buildx ───────────────────────────────
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # ── 3. Derive branch name & image tag ─────────────────────
+      - name: Set image tag
+        id: vars
+        run: |
+          BRANCH=$(echo "${GITHUB_REF_NAME}" | sed 's/[^a-zA-Z0-9._-]/-/g')
+          SHORT_SHA=$(echo "${GITHUB_SHA}" | cut -c1-7)
+          IMAGE_TAG="${BRANCH}-${SHORT_SHA}"
+          ECS_SERVICE="iot-dashboard-${BRANCH}"
+
+          echo "branch=${BRANCH}"           >> $GITHUB_OUTPUT
+          echo "image_tag=${IMAGE_TAG}"     >> $GITHUB_OUTPUT
+          echo "ecs_service=${ECS_SERVICE}" >> $GITHUB_OUTPUT
+
+          echo "📦 Image tag : ${IMAGE_TAG}"
+          echo "🚀 ECS service: ${ECS_SERVICE}"
+
+      # ── 4. Configure AWS credentials ──────────────────────────
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ secrets.AWS_REGION }}
+
+      # ── 5. Login to ECR ───────────────────────────────────────
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # ── 6. Build & push SHA-tagged image ──────────────────────
+      #    Then re-tag as latest-<branch> via imagetools
+      #    (avoids the dual -t overwrite bug in buildx)
+      - name: Build, tag, and push image to ECR
+        id: build-image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG:    ${{ steps.vars.outputs.image_tag }}
+          BRANCH:       ${{ steps.vars.outputs.branch }}
+        run: |
+          IMAGE_URI="${ECR_REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}"
+          LATEST_URI="${ECR_REGISTRY}/${ECR_REPOSITORY}:latest-${BRANCH}"
+
+          # Build and push with SHA tag only
+          docker buildx build \
+            --platform linux/amd64 \
+            --provenance=false \
+            --push \
+            -t "${IMAGE_URI}" \
+            .
+
+          # Re-tag as latest-<branch> from the already-pushed image
+          # imagetools create never overwrites the SHA tag
+          docker buildx imagetools create \
+            --tag "${LATEST_URI}" \
+            "${IMAGE_URI}"
+
+          echo "image_uri=${IMAGE_URI}" >> $GITHUB_OUTPUT
+          echo "✅ Pushed SHA tag : ${IMAGE_URI}"
+          echo "✅ Pushed latest  : ${LATEST_URI}"
+
+      # ── 7. Delete old images — keep only last 2 per branch ────
+      - name: Cleanup old ECR images (keep last 2)
+        env:
+          BRANCH: ${{ steps.vars.outputs.branch }}
+        run: |
+          echo "🧹 Cleaning up old images for branch: ${BRANCH}"
+
+          IMAGE_TAGS=$(aws ecr list-images \
+            --repository-name ${{ secrets.ECR_REPOSITORY }} \
+            --filter tagStatus=TAGGED \
+            --query "imageIds[?starts_with(imageTag, '${BRANCH}-')].imageTag" \
+            --output json \
+            | jq -r '.[]' \
+            | sort)
+
+          TOTAL=$(echo "$IMAGE_TAGS" | grep -c . || true)
+          echo "Found ${TOTAL} versioned image(s) for branch '${BRANCH}'"
+
+          if [ "$TOTAL" -gt 2 ]; then
+            DELETE_TAGS=$(echo "$IMAGE_TAGS" | head -n $(( TOTAL - 2 )))
+            echo "Deleting $(echo "$DELETE_TAGS" | wc -l | tr -d ' ') old image(s):"
+            echo "$DELETE_TAGS"
+
+            IMAGE_IDS=$(echo "$DELETE_TAGS" | \
+              jq -R '{imageTag: .}' | \
+              jq -s '.')
+
+            aws ecr batch-delete-image \
+              --repository-name ${{ secrets.ECR_REPOSITORY }} \
+              --image-ids "$IMAGE_IDS"
+
+            echo "✅ Old images deleted"
+          else
+            echo "✅ Only ${TOTAL} image(s) — nothing to delete"
+          fi
+
+          # Also clean up untagged images
+          UNTAGGED=$(aws ecr list-images \
+            --repository-name ${{ secrets.ECR_REPOSITORY }} \
+            --filter tagStatus=UNTAGGED \
+            --query 'imageIds[*]' \
+            --output json)
+
+          if [ "$UNTAGGED" != "[]" ]; then
+            echo "🧹 Deleting untagged images..."
+            aws ecr batch-delete-image \
+              --repository-name ${{ secrets.ECR_REPOSITORY }} \
+              --image-ids "$UNTAGGED"
+            echo "✅ Untagged images deleted"
+          fi
+
+      # ── 8. Download current task definition ───────────────────
+      - name: Download current task definition
+        run: |
+          aws ecs describe-task-definition \
+            --task-definition ${{ secrets.TASK_DEFINITION_FAMILY }} \
+            --query taskDefinition \
+            > task-definition.json
+          echo "📄 Task definition downloaded"
+
+      # ── 9. Strip fields that break task definition registration ─
+      - name: Clean task definition
+        run: |
+          jq 'del(
+            .enableFaultInjection,
+            .taskDefinitionArn,
+            .requiresAttributes,
+            .compatibilities,
+            .revision,
+            .status,
+            .registeredAt,
+            .registeredBy
+          )' task-definition.json > clean-task-definition.json
+          mv clean-task-definition.json task-definition.json
+          echo "🧹 Cleaned task definition"
+          echo "📄 Image currently in task def:"
+          jq -r '.containerDefinitions[0].image' task-definition.json
+
+      # ── 10. Inject new image URI into task definition ─────────
+      - name: Update image in task definition
+        id: task-def
+        uses: aws-actions/amazon-ecs-render-task-definition@v1.4.0
+        with:
+          task-definition: task-definition.json
+          container-name:  ${{ secrets.CONTAINER_NAME }}
+          image:           ${{ steps.build-image.outputs.image_uri }}
+
+      # ── 11. Verify image before deploying ─────────────────────
+      - name: Verify image in task definition
+        run: |
+          echo "📄 Image being deployed:"
+          jq -r '.containerDefinitions[0].image' ${{ steps.task-def.outputs.task-definition }}
+
+      # ── 12. Deploy to branch-specific ECS service ─────────────
+      - name: Deploy to ECS service
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition:            ${{ steps.task-def.outputs.task-definition }}
+          service:                    ${{ steps.vars.outputs.ecs_service }}
+          cluster:                    ${{ env.ECS_CLUSTER }}
+          wait-for-service-stability: true
+          force-new-deployment:       true
+
+      # ── 13. Summary ───────────────────────────────────────────
+      - name: Deployment summary
+        run: |
+          echo "════════════════════════════════════════"
+          echo "  ✅  Deployment complete"
+          echo "  Branch  : ${{ steps.vars.outputs.branch }}"
+          echo "  Image   : ${{ steps.build-image.outputs.image_uri }}"
+          echo "  Service : ${{ steps.vars.outputs.ecs_service }}"
+          echo "  Cluster : ${{ env.ECS_CLUSTER }}"
+          echo "════════════════════════════════════════"

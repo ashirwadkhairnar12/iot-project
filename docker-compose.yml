@@ -1,0 +1,69 @@
+version: "3.9"
+
+# ============================================================
+# docker-compose.yml — TimescaleDB + Dashboard (fully Dockerised)
+#
+# Set variables in .env:
+#   DB_PASSWORD=<your password>       (required)
+#   DB_NAME=iot_data                  (default)
+#   DB_USER=iot_user                  (default)
+# ============================================================
+
+services:
+
+  timescaledb:
+    image: timescale/timescaledb:latest-pg16
+    container_name: iot-timescaledb
+    restart: unless-stopped
+
+    environment:
+      POSTGRES_DB:       ${DB_NAME:-iot_data}
+      POSTGRES_USER:     ${DB_USER:-iot_user}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+
+    volumes:
+      - timescale_data:/var/lib/postgresql/data          # persistent storage
+      - ./infrastructure/init.sql:/docker-entrypoint-initdb.d/init.sql  # auto-runs on first start
+
+    ports:
+      - "5432:5432"   # expose for Lambda / local psql access
+
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-iot_user} -d ${DB_NAME:-iot_data}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  dashboard:
+    build:
+      context: ./dashboard
+      dockerfile: Dockerfile
+    container_name: iot-dashboard
+    restart: unless-stopped
+
+    environment:
+      DB_HOST:     timescaledb          # service name = hostname inside Docker network
+      DB_PORT:     ${DB_PORT:-5432}
+      DB_NAME:     ${DB_NAME:-iot_data}
+      DB_USER:     ${DB_USER:-iot_user}
+      DB_PASSWORD: ${DB_PASSWORD}
+      FLASK_DEBUG: "0"
+
+    ports:
+      - "80:5000"
+
+    depends_on:
+      timescaledb:
+        condition: service_healthy      # wait until TimescaleDB passes health check
+
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+volumes:
+  timescale_data:
+    driver: local
