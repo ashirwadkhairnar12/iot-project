@@ -103,9 +103,9 @@ kinetic-iot/
 ### EC2 Instance (TimescaleDB + Backend)
 | Setting | Value |
 |---------|-------|
-| AMI | Ubuntu 22.04 LTS |
+| AMI | Ubuntu 26.04 LTS |
 | Instance Type | t3.medium minimum |
-| Storage | 30 GB gp3 |
+| Storage | 15 GB gp3 |
 | Public IP | Not required (private DB) |
 
 **Security Group (`sg-timescaledb`):**
